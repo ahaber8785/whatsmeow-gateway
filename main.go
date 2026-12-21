@@ -37,6 +37,15 @@ func main() {
 	if err != nil {
 		log.Fatalf("config: %v", err)
 	}
+	if len(os.Args) > 1 && os.Args[1] == "token" {
+		// Operator CLI for scoped-token administration (issue / list /
+		// revoke) — the break-glass path that works without any HTTP
+		// credential. It touches only the message store.
+		if err := runTokenCommand(cfg, os.Args[2:]); err != nil {
+			log.Fatalf("token: %v", err)
+		}
+		return
+	}
 	if cfg.AllowInsecureNoAuth {
 		log.Printf("WARNING: GATEWAY_ALLOW_NO_AUTH=1 — API authentication is DISABLED (H-1 dev bypass). Never run this way outside loopback dev.")
 	}
@@ -69,6 +78,11 @@ func main() {
 	}
 	defer ms.Close()
 
+	tokenStore, err := newTokenStore(ms)
+	if err != nil {
+		log.Fatalf("token store: %v", err)
+	}
+
 	hook := newWebhookPoster(cfg.WebhookURL, cfg.WebhookSecret)
 	sessions := make(map[string]*Session, len(cfg.Sessions))
 	for _, sc := range cfg.Sessions {
@@ -89,7 +103,7 @@ func main() {
 		}
 	}
 
-	srv := &server{cfg: cfg, sessions: sessions, store: ms}
+	srv := &server{cfg: cfg, sessions: sessions, store: ms, tokens: tokenStore}
 	// Server timeouts (M-4): header/body reads are tightly bounded;
 	// the write deadline is generous because a media download may
 	// legitimately park on a phone re-upload (75s) before writing.

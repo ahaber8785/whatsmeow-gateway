@@ -21,6 +21,9 @@ services:
       DEVICE_DB_URL: "postgres://wmgw_device:${WMGW_DEVICE_DB_PASSWORD:?set in host env}@db:5432/wm_device?sslmode=disable"
       MSG_DB_URL: "postgres://wmgw_msg:${WMGW_MSG_DB_PASSWORD:?set in host env}@db:5432/wm_messages?sslmode=disable"
       GATEWAY_API_KEY: "${GATEWAY_API_KEY:?set in host env}"
+      # Scoped-token phase 3: set to 1 once every client runs on a
+      # scoped token — the gateway then refuses the global key.
+      GATEWAY_DISABLE_GLOBAL_KEY: "${GATEWAY_DISABLE_GLOBAL_KEY:-}"
       WEBHOOK_URL: "${WEBHOOK_URL:-}"
       WEBHOOK_SECRET: "${WEBHOOK_SECRET:-}"
     volumes:

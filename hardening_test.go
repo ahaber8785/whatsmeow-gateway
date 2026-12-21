@@ -12,6 +12,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"google.golang.org/protobuf/proto"
 )
 
 // H-1: the gateway refuses to start with an empty API key unless the
@@ -45,7 +48,7 @@ func TestAuthMiddleware(t *testing.T) {
 			req.Header.Set("Authorization", header)
 		}
 		rec := httptest.NewRecorder()
-		srv.auth(next)(rec, req)
+		srv.require(RoleRead)(next)(rec, req)
 		return rec.Code
 	}
 	srv := &server{cfg: &Config{APIKey: "test-key-123"}}
@@ -318,5 +321,76 @@ func TestSanitizeFilename(t *testing.T) {
 	}
 	if got := sanitizeFilename(""); got == "" {
 		t.Fatal("sanitizeFilename returned empty")
+	}
+}
+
+// Reply linkage: reply_to comes out of the proto's ContextInfo —
+// classifyMessage must surface it so a stored row can name the
+// message it answered.
+func TestClassifyExtractsReplyTo(t *testing.T) {
+	msg := &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+		Text: proto.String("the answer"),
+		ContextInfo: &waE2E.ContextInfo{
+			StanzaID:    proto.String("3EB0QUOTEDID"),
+			Participant: proto.String("15550001111@s.whatsapp.net"),
+		},
+	}}
+	typ, body, _, _, rt := classifyMessage(msg)
+	if typ != "text" || body != "the answer" {
+		t.Fatalf("classify = (%q, %q)", typ, body)
+	}
+	if rt.ID != "3EB0QUOTEDID" || rt.Sender != "15550001111@s.whatsapp.net" {
+		t.Fatalf("replyTo = %+v", rt)
+	}
+	// A plain conversation is never a reply.
+	_, _, _, _, rt = classifyMessage(&waE2E.Message{Conversation: proto.String("plain")})
+	if rt.ID != "" || rt.Sender != "" {
+		t.Fatalf("plain conversation replyTo = %+v", rt)
+	}
+	// And the fields serialize under the public names.
+	m := StoredMessage{ID: "X"}
+	m.ReplyToID = "3EB0QUOTEDID"
+	m.ReplyToSender = "15550001111@s.whatsapp.net"
+	b, _ := json.Marshal(m)
+	if !strings.Contains(string(b), `"reply_to":"3EB0QUOTEDID"`) ||
+		!strings.Contains(string(b), `"reply_to_sender":"15550001111@s.whatsapp.net"`) {
+		t.Fatalf("stored message JSON lacks reply fields: %s", b)
+	}
+}
+
+// The @bot content-less flood is skipped at the store; everything
+// else still stores.
+func TestSkipReadModelRowBotFlood(t *testing.T) {
+	flood := StoredMessage{ChatJID: "123456789012345@bot", Type: "other"}
+	if !skipReadModelRow(flood) {
+		t.Fatal("bot flood row not skipped")
+	}
+	keep := []StoredMessage{
+		{ChatJID: "123456789012345@bot", Type: "text", Body: "a real bot reply"},
+		{ChatJID: "123456789012345@bot", Type: "image", MediaURL: "https://mmg.whatsapp.net/x"},
+		{ChatJID: "12345@lid", Type: "other"},
+		{ChatJID: "12345@g.us", Type: "other"},
+	}
+	for i, m := range keep {
+		if skipReadModelRow(m) {
+			t.Fatalf("keep[%d] wrongly skipped: %+v", i, m)
+		}
+	}
+	// End to end through the mem store: flood in, only real rows land.
+	st := newMemStore()
+	err := st.PutMessages(context.Background(), []StoredMessage{
+		{SessionID: "s", ChatJID: "123456789012345@bot", ID: "F1", Type: "other"},
+		{SessionID: "s", ChatJID: "123456789012345@bot", ID: "F2", Type: "other"},
+		{SessionID: "s", ChatJID: "123456789012345@bot", ID: "R1", Type: "text", Body: "real"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := st.FetchMessages(context.Background(), "s", "123456789012345@bot", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].ID != "R1" {
+		t.Fatalf("mem store kept %d rows, want only R1: %+v", len(rows), rows)
 	}
 }

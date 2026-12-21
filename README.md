@@ -127,11 +127,26 @@ first-wins timestamps, never downgraded by out-of-order receipts. The
 `status_bridge` field carries the ack vocabulary for consumers that use
 those words.
 
-Authentication: set `GATEWAY_API_KEY` in the environment. It is never read
-from a config file and must never be committed. The gateway fails
-closed: with the key unset it refuses to start. The only bypass is the
-explicit dev flag `GATEWAY_ALLOW_NO_AUTH=1` (loopback development
-only; loudly logged at startup). The key comparison is constant-time.
+Authentication: scoped tokens. A token is `wmgw_<id>_<secret>`; only
+the SHA-256 hash of the secret is stored (`wm_api_tokens`). Roles are
+ordered and enforced per route: `read` (GET routes), `write` (read +
+sends, archive/pin, history/resend/backfill), `admin` (write + chat
+delete, connect/disconnect/logout, pairing, token administration via
+`POST/GET /admin/tokens` and `DELETE /admin/tokens/{id}`). Each token
+is scoped to a list of session ids (`*` = all); session listings and
+the global event feed are filtered to the token's scope. Tokens can
+expire and are revocable with immediate effect. Box-side, with no HTTP
+credential: `whatsmeow-gateway token issue|list|revoke`.
+
+The legacy single key still works while enabled: set
+`GATEWAY_API_KEY` in the environment (never read from a config file,
+never committed). The gateway fails closed: with no key and no
+retirement flag it refuses to start. Once every client runs on a
+scoped token, set `GATEWAY_DISABLE_GLOBAL_KEY=1` to retire the global
+key — it is then refused (401) and scoped tokens are the only way in.
+The only auth bypass is the explicit dev flag
+`GATEWAY_ALLOW_NO_AUTH=1` (loopback development only; loudly logged
+at startup). All credential comparisons are constant-time.
 
 ## Media download and old media
 

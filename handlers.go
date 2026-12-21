@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -33,6 +32,10 @@ type server struct {
 	cfg      *Config
 	sessions map[string]*Session
 	store    MsgStore
+	tokens   TokenStore
+
+	tokenTouchMu sync.Mutex
+	tokenTouch   map[string]time.Time
 
 	gateMu sync.Mutex
 	gates  map[string]*sessionGate
@@ -101,61 +104,44 @@ func (srv *server) routes() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true})
 	})
-	mux.HandleFunc("GET /sessions", srv.auth(srv.listSessions))
-	mux.HandleFunc("GET /sessions/{id}/connection_state", srv.auth(srv.connState))
-	mux.HandleFunc("GET /sessions/{id}/appstate_health", srv.auth(srv.appStateHealth))
-	mux.HandleFunc("POST /sessions/{id}/connect", srv.auth(srv.connect))
-	mux.HandleFunc("POST /sessions/{id}/disconnect", srv.auth(srv.disconnect))
-	mux.HandleFunc("POST /sessions/{id}/logout", srv.auth(srv.logout))
+	// Scoped-token administration: admin role only (auth.go).
+	mux.HandleFunc("POST /admin/tokens", srv.require(RoleAdmin)(srv.issueToken))
+	mux.HandleFunc("GET /admin/tokens", srv.require(RoleAdmin)(srv.listTokens))
+	mux.HandleFunc("DELETE /admin/tokens/{id}", srv.require(RoleAdmin)(srv.revokeToken))
+	// Reads: read role (write/admin include it by role order).
+	mux.HandleFunc("GET /sessions", srv.require(RoleRead)(srv.listSessions))
+	mux.HandleFunc("GET /sessions/{id}/connection_state", srv.require(RoleRead)(srv.connState))
+	mux.HandleFunc("GET /sessions/{id}/appstate_health", srv.require(RoleRead)(srv.appStateHealth))
+	mux.HandleFunc("GET /sessions/{id}/chats", srv.require(RoleRead)(srv.listChats))
+	mux.HandleFunc("GET /sessions/{id}/chats/{jid}", srv.require(RoleRead)(srv.getChat))
+	mux.HandleFunc("GET /sessions/{id}/chats/{jid}/messages", srv.require(RoleRead)(srv.fetchMessages))
+	mux.HandleFunc("GET /sessions/{id}/chats/{jid}/messages/{mid}/media", srv.require(RoleRead)(srv.getMessageMedia))
+	mux.HandleFunc("GET /sessions/{id}/search", srv.require(RoleRead)(srv.search))
+	mux.HandleFunc("GET /sessions/{id}/events_since", srv.require(RoleRead)(srv.eventsSince))
+	mux.HandleFunc("GET /events_since", srv.require(RoleRead)(srv.eventsSinceAll))
+	mux.HandleFunc("GET /sessions/{id}/lids", srv.require(RoleRead)(srv.lids))
+	mux.HandleFunc("GET /sessions/{id}/resolve/{jid}", srv.require(RoleRead)(srv.resolve))
+	mux.HandleFunc("GET /sessions/{id}/messages/{mid}/status", srv.require(RoleRead)(srv.messageStatus))
+	mux.HandleFunc("GET /sessions/{id}/contacts", srv.require(RoleRead)(srv.contacts))
+	mux.HandleFunc("GET /sessions/{id}/media-stats", srv.require(RoleRead)(srv.mediaStats))
+	mux.HandleFunc("GET /sessions/{id}/check-numbers", srv.require(RoleRead)(srv.checkNumbers))
+	// Writes: sends + app-state archive/pin + phone-bothering requests.
+	mux.HandleFunc("POST /sessions/{id}/send/text", srv.require(RoleWrite)(srv.sendText))
+	mux.HandleFunc("POST /sessions/{id}/send/media", srv.require(RoleWrite)(srv.sendMedia))
+	mux.HandleFunc("POST /sessions/{id}/chats/{jid}/archive", srv.require(RoleWrite)(srv.archive))
+	mux.HandleFunc("POST /sessions/{id}/chats/{jid}/pin", srv.require(RoleWrite)(srv.pin))
+	mux.HandleFunc("POST /sessions/{id}/chats/{jid}/history-request", srv.require(RoleWrite)(srv.historyRequest))
+	mux.HandleFunc("POST /sessions/{id}/check-numbers", srv.require(RoleWrite)(srv.checkNumbers))
+	mux.HandleFunc("POST /sessions/{id}/chats/{jid}/messages/{mid}/resend-request", srv.require(RoleWrite)(srv.resendRequest))
+	mux.HandleFunc("POST /sessions/{id}/media-backfill", srv.require(RoleWrite)(srv.mediaBackfill))
+	// Admin: destructive + session lifecycle + pairing.
+	mux.HandleFunc("DELETE /sessions/{id}/chats/{jid}", srv.require(RoleAdmin)(srv.deleteChat))
+	mux.HandleFunc("POST /sessions/{id}/connect", srv.require(RoleAdmin)(srv.connect))
+	mux.HandleFunc("POST /sessions/{id}/disconnect", srv.require(RoleAdmin)(srv.disconnect))
+	mux.HandleFunc("POST /sessions/{id}/logout", srv.require(RoleAdmin)(srv.logout))
 	// PERISHABLE: mint once, surface immediately, never re-poll. See RUNBOOK.
-	mux.HandleFunc("POST /sessions/{id}/pair-code", srv.auth(srv.pairCode))
-	mux.HandleFunc("GET /sessions/{id}/chats", srv.auth(srv.listChats))
-	mux.HandleFunc("GET /sessions/{id}/chats/{jid}", srv.auth(srv.getChat))
-	mux.HandleFunc("GET /sessions/{id}/chats/{jid}/messages", srv.auth(srv.fetchMessages))
-	mux.HandleFunc("GET /sessions/{id}/chats/{jid}/messages/{mid}/media", srv.auth(srv.getMessageMedia))
-	mux.HandleFunc("POST /sessions/{id}/chats/{jid}/history-request", srv.auth(srv.historyRequest))
-	mux.HandleFunc("GET /sessions/{id}/search", srv.auth(srv.search))
-	mux.HandleFunc("GET /sessions/{id}/events_since", srv.auth(srv.eventsSince))
-	mux.HandleFunc("GET /events_since", srv.auth(srv.eventsSinceAll))
-	mux.HandleFunc("POST /sessions/{id}/send/text", srv.auth(srv.sendText))
-	mux.HandleFunc("POST /sessions/{id}/send/media", srv.auth(srv.sendMedia))
-	mux.HandleFunc("POST /sessions/{id}/chats/{jid}/archive", srv.auth(srv.archive))
-	mux.HandleFunc("POST /sessions/{id}/chats/{jid}/pin", srv.auth(srv.pin))
-	mux.HandleFunc("DELETE /sessions/{id}/chats/{jid}", srv.auth(srv.deleteChat))
-	mux.HandleFunc("GET /sessions/{id}/lids", srv.auth(srv.lids))
-	mux.HandleFunc("GET /sessions/{id}/resolve/{jid}", srv.auth(srv.resolve))
-	mux.HandleFunc("POST /sessions/{id}/check-numbers", srv.auth(srv.checkNumbers))
-	mux.HandleFunc("GET /sessions/{id}/check-numbers", srv.auth(srv.checkNumbers))
-	mux.HandleFunc("GET /sessions/{id}/messages/{mid}/status", srv.auth(srv.messageStatus))
-	mux.HandleFunc("GET /sessions/{id}/contacts", srv.auth(srv.contacts))
-	mux.HandleFunc("POST /sessions/{id}/chats/{jid}/messages/{mid}/resend-request", srv.auth(srv.resendRequest))
-	mux.HandleFunc("POST /sessions/{id}/media-backfill", srv.auth(srv.mediaBackfill))
-	mux.HandleFunc("GET /sessions/{id}/media-stats", srv.auth(srv.mediaStats))
+	mux.HandleFunc("POST /sessions/{id}/pair-code", srv.require(RoleAdmin)(srv.pairCode))
 	return mux
-}
-
-func (srv *server) auth(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if srv.cfg.APIKey == "" {
-			// H-1: fail CLOSED. loadConfig refuses to start in this
-			// state unless the explicit dev bypass is set; this is
-			// defense in depth so no future construction path can
-			// quietly serve an unauthenticated API.
-			if srv.cfg.AllowInsecureNoAuth {
-				next(w, r)
-				return
-			}
-			writeJSON(w, 401, map[string]any{"error": "unauthorized"})
-			return
-		}
-		got := r.Header.Get("Authorization")
-		want := "Bearer " + srv.cfg.APIKey
-		if len(got) != len(want) || subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
-			writeJSON(w, 401, map[string]any{"error": "unauthorized"})
-			return
-		}
-		next(w, r)
-	}
 }
 
 func (srv *server) session(w http.ResponseWriter, r *http.Request) *Session {
@@ -193,8 +179,12 @@ func decodeJSONLimit(w http.ResponseWriter, r *http.Request, v any, limit int64)
 }
 
 func (srv *server) listSessions(w http.ResponseWriter, r *http.Request) {
+	p := principalFrom(r)
 	out := []connState{}
 	for _, s := range srv.sessions {
+		if p != nil && !p.allowsSession(s.cfg.ID) {
+			continue // scoped tokens see only their own sessions
+		}
 		out = append(out, s.state())
 	}
 	writeJSON(w, 200, out)
@@ -738,6 +728,17 @@ func (srv *server) eventsSince(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, 502, err)
 		return
+	}
+	if p := principalFrom(r); p != nil && r.PathValue("id") == "" {
+		// Global feed: a scoped token only ever sees its own
+		// sessions' events, even on the combined route.
+		filtered := evts[:0]
+		for _, e := range evts {
+			if p.allowsSession(e.SessionID) {
+				filtered = append(filtered, e)
+			}
+		}
+		evts = filtered
 	}
 	writeJSON(w, 200, evts)
 }

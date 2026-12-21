@@ -26,6 +26,14 @@ type StoredMessage struct {
 	Type      string    `json:"type"` // text|image|video|audio|document|sticker|other
 	Body      string    `json:"body,omitempty"`
 	MediaMIME string    `json:"media_mimetype,omitempty"`
+	// Reply linkage: the quoted message's ID and sender, from the
+	// proto's ContextInfo (StanzaID / Participant), extracted by
+	// classifyMessage at ingest. Without it a fetched row cannot name
+	// the message it answered. Additive: rows stored before this field
+	// existed simply have both empty; a history re-request or resend
+	// re-flow fills them like the media fields.
+	ReplyToID     string `json:"reply_to,omitempty"`
+	ReplyToSender string `json:"reply_to_sender,omitempty"`
 	// DownloadableMessage fields, persisted at ingest.
 	// whatsmeow's client.Download needs exactly these to fetch and
 	// decrypt a media blob from WhatsApp's servers; if the waE2E proto
@@ -144,6 +152,23 @@ type MsgStore interface {
 	Close() error
 }
 
+// skipReadModelRow guards the read model against the Meta AI bot
+// chat's content-less event stream: the …@bot chat emits a continuous
+// stream of unclassifiable protos with no body and no media, which the
+// ingest paths would otherwise store as type "other" rows — thousands
+// of empty rows that carry nothing a reader can use and bury the
+// chat's real rows. The guard drops exactly that shape at the store
+// choke point (both implementations, live + history paths): a
+// @bot-chat row with no type, no body and no media fields. Bot rows
+// WITH content (text replies, media) still store, and no other chat
+// is affected.
+func skipReadModelRow(m StoredMessage) bool {
+	if m.Type != "other" || m.Body != "" || m.MediaURL != "" || len(m.MediaKey) > 0 {
+		return false
+	}
+	return strings.HasSuffix(m.ChatJID, "@bot")
+}
+
 // ---------- in-memory implementation (dev / tests / no MSG_DB_URL) ----------
 
 type memStore struct {
@@ -161,6 +186,9 @@ func newMemStore() *memStore {
 }
 
 func (s *memStore) PutMessage(_ context.Context, m StoredMessage) error {
+	if skipReadModelRow(m) {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.msgs {
@@ -177,6 +205,9 @@ func (s *memStore) PutMessages(_ context.Context, msgs []StoredMessage) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, m := range msgs {
+		if skipReadModelRow(m) {
+			continue
+		}
 		replaced := false
 		for i := range s.msgs {
 			if s.msgs[i].SessionID == m.SessionID && s.msgs[i].ChatJID == m.ChatJID && s.msgs[i].ID == m.ID {
@@ -571,6 +602,9 @@ ALTER TABLE wm_messages ADD COLUMN IF NOT EXISTS media_key bytea;
 ALTER TABLE wm_messages ADD COLUMN IF NOT EXISTS media_file_sha256 bytea;
 ALTER TABLE wm_messages ADD COLUMN IF NOT EXISTS media_file_enc_sha256 bytea;
 ALTER TABLE wm_messages ADD COLUMN IF NOT EXISTS media_file_length bigint NOT NULL DEFAULT 0;
+-- Reply linkage: additive only, same pattern as media.
+ALTER TABLE wm_messages ADD COLUMN IF NOT EXISTS reply_to_id text NOT NULL DEFAULT '';
+ALTER TABLE wm_messages ADD COLUMN IF NOT EXISTS reply_to_sender text NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS wm_messages_chat_ts ON wm_messages (session_id, chat_jid, ts);
 CREATE TABLE IF NOT EXISTS wm_events (
   id bigserial PRIMARY KEY, session_id text NOT NULL, kind text NOT NULL,
@@ -609,8 +643,9 @@ func newPGStore(url string) (*pgStore, error) {
 // field-less row (e.g. an older in-flight payload) never erases them.
 const putMessageSQL = `INSERT INTO wm_messages
 	(session_id,chat_jid,sender_jid,id,ts,from_me,type,body,media_mime,
-	 media_url,media_direct_path,media_key,media_file_sha256,media_file_enc_sha256,media_file_length)
-	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+	 media_url,media_direct_path,media_key,media_file_sha256,media_file_enc_sha256,media_file_length,
+	 reply_to_id,reply_to_sender)
+	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
 	ON CONFLICT (session_id,chat_jid,id) DO UPDATE SET
 		sender_jid=EXCLUDED.sender_jid, ts=EXCLUDED.ts, from_me=EXCLUDED.from_me,
 		type=EXCLUDED.type, body=EXCLUDED.body, media_mime=EXCLUDED.media_mime,
@@ -619,13 +654,18 @@ const putMessageSQL = `INSERT INTO wm_messages
 		media_key=COALESCE(EXCLUDED.media_key, wm_messages.media_key),
 		media_file_sha256=COALESCE(EXCLUDED.media_file_sha256, wm_messages.media_file_sha256),
 		media_file_enc_sha256=COALESCE(EXCLUDED.media_file_enc_sha256, wm_messages.media_file_enc_sha256),
-		media_file_length=CASE WHEN EXCLUDED.media_file_length>0 THEN EXCLUDED.media_file_length ELSE wm_messages.media_file_length END`
+		media_file_length=CASE WHEN EXCLUDED.media_file_length>0 THEN EXCLUDED.media_file_length ELSE wm_messages.media_file_length END,
+		reply_to_id=CASE WHEN EXCLUDED.reply_to_id<>'' THEN EXCLUDED.reply_to_id ELSE wm_messages.reply_to_id END,
+		reply_to_sender=CASE WHEN EXCLUDED.reply_to_sender<>'' THEN EXCLUDED.reply_to_sender ELSE wm_messages.reply_to_sender END`
 
 func (s *pgStore) PutMessage(ctx context.Context, m StoredMessage) error {
+	if skipReadModelRow(m) {
+		return nil
+	}
 	_, err := s.db.ExecContext(ctx, putMessageSQL,
 		m.SessionID, m.ChatJID, m.SenderJID, m.ID, m.Timestamp, m.FromMe, m.Type, m.Body, m.MediaMIME,
 		m.MediaURL, m.MediaDirectPath, nullBytes(m.MediaKey), nullBytes(m.MediaFileSHA256),
-		nullBytes(m.MediaFileEncSHA256), int64(m.MediaFileLength))
+		nullBytes(m.MediaFileEncSHA256), int64(m.MediaFileLength), m.ReplyToID, m.ReplyToSender)
 	return err
 }
 
@@ -653,10 +693,13 @@ func (s *pgStore) PutMessages(ctx context.Context, msgs []StoredMessage) error {
 	}
 	defer stmt.Close()
 	for _, m := range msgs {
+		if skipReadModelRow(m) {
+			continue
+		}
 		if _, err := stmt.ExecContext(ctx, m.SessionID, m.ChatJID, m.SenderJID, m.ID,
 			m.Timestamp, m.FromMe, m.Type, m.Body, m.MediaMIME,
 			m.MediaURL, m.MediaDirectPath, nullBytes(m.MediaKey), nullBytes(m.MediaFileSHA256),
-			nullBytes(m.MediaFileEncSHA256), int64(m.MediaFileLength)); err != nil {
+			nullBytes(m.MediaFileEncSHA256), int64(m.MediaFileLength), m.ReplyToID, m.ReplyToSender); err != nil {
 			return err
 		}
 	}
@@ -725,7 +768,8 @@ func scanMsgs(rows *sql.Rows) ([]StoredMessage, error) {
 		var m StoredMessage
 		var fileLen int64
 		if err := rows.Scan(&m.SessionID, &m.ChatJID, &m.SenderJID, &m.ID, &m.Timestamp, &m.FromMe, &m.Type, &m.Body, &m.MediaMIME,
-			&m.MediaURL, &m.MediaDirectPath, &m.MediaKey, &m.MediaFileSHA256, &m.MediaFileEncSHA256, &fileLen); err != nil {
+			&m.MediaURL, &m.MediaDirectPath, &m.MediaKey, &m.MediaFileSHA256, &m.MediaFileEncSHA256, &fileLen,
+			&m.ReplyToID, &m.ReplyToSender); err != nil {
 			return nil, err
 		}
 		m.MediaFileLength = uint64(fileLen)
@@ -734,7 +778,7 @@ func scanMsgs(rows *sql.Rows) ([]StoredMessage, error) {
 	return out, rows.Err()
 }
 
-const msgCols = `session_id,chat_jid,sender_jid,id,ts,from_me,type,body,media_mime,media_url,media_direct_path,media_key,media_file_sha256,media_file_enc_sha256,media_file_length`
+const msgCols = `session_id,chat_jid,sender_jid,id,ts,from_me,type,body,media_mime,media_url,media_direct_path,media_key,media_file_sha256,media_file_enc_sha256,media_file_length,reply_to_id,reply_to_sender`
 
 func (s *pgStore) FetchMessages(ctx context.Context, sessionID, chatJID string, limit int) ([]StoredMessage, error) {
 	limit = clampLimit(limit, 100)

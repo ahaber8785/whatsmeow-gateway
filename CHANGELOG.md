@@ -2,6 +2,28 @@
 
 ## Unreleased — v0.1.0 scaffold
 
+- Reply linkage: `classifyMessage` now extracts the quoted message's
+  ID and sender from the proto's `ContextInfo`, stored as additive
+  `reply_to_id` / `reply_to_sender` columns and serialized as
+  `reply_to` / `reply_to_sender` — fetched rows can name the message
+  they answered. Rows stored earlier stay empty until a history
+  re-request or resend re-flows their proto.
+- Read-model flood guard: content-less rows from the Meta AI bot chat
+  (`…@bot` — no type, no body, no media) are dropped at the store
+  choke point in both store implementations; bot rows with content
+  and all other chats are unaffected.
+- Scoped API tokens replace the single global key: tokens are
+  `wmgw_<id>_<secret>` with only the SHA-256 hash of the secret
+  stored (`wm_api_tokens`); ordered roles (`read` < `write` <
+  `admin`) enforced per route at registration — reads are GET-only,
+  sends and archive/pin need `write`, chat delete, session lifecycle,
+  pairing and token administration need `admin`; per-token session
+  scoping filters session lists and the global event feed. Token
+  administration via `/admin/tokens` (admin only) or the box-side
+  `whatsmeow-gateway token issue|list|revoke` CLI. The legacy
+  `GATEWAY_API_KEY` remains an implicit admin token until
+  `GATEWAY_DISABLE_GLOBAL_KEY=1` retires it.
+
 - Hardening release (external red-team review): auth fails closed
   (no API key = no start; constant-time compare); media
   `DownloadableMessage` fields are never serialized (`json:"-"`) —

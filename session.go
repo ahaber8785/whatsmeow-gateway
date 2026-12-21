@@ -577,7 +577,7 @@ func (s *Session) storeHistorySync(ctx context.Context, evt *events.HistorySync)
 			if senderID == "" {
 				senderID = msgChatID
 			}
-			typ, body, mime, mf := classifyMessage(wmi.GetMessage())
+			typ, body, mime, mf, rt := classifyMessage(wmi.GetMessage())
 			sm := StoredMessage{
 				SessionID: s.cfg.ID,
 				ChatJID:   msgChatID,
@@ -593,6 +593,7 @@ func (s *Session) storeHistorySync(ctx context.Context, evt *events.HistorySync)
 			// fields — persisting them here is also the recovery path
 			// for media stored before the media-persistence build.
 			mf.applyTo(&sm)
+			rt.applyTo(&sm)
 			if isMediaType(typ) {
 				// Record exactly which downloadable fields the SERVED
 				// proto carried for this message — presence and lengths
@@ -945,9 +946,50 @@ func extractMessage(sessionID string, evt *events.Message) StoredMessage {
 		Type:      "other",
 	}
 	var mf mediaFields
-	m.Type, m.Body, m.MediaMIME, mf = classifyMessage(evt.Message)
+	var rt replyToRef
+	m.Type, m.Body, m.MediaMIME, mf, rt = classifyMessage(evt.Message)
 	mf.applyTo(&m)
+	rt.applyTo(&m)
 	return m
+}
+
+// replyToRef is the quoted-message linkage of a message: the proto's
+// ContextInfo carries the stanza ID of the message being replied to
+// and (usually) its sender. classifyMessage extracts it so fetched
+// rows can name the message they answered.
+type replyToRef struct {
+	ID     string
+	Sender string
+}
+
+func (r replyToRef) applyTo(m *StoredMessage) {
+	m.ReplyToID = r.ID
+	m.ReplyToSender = r.Sender
+}
+
+// contextReplyTo reads the ContextInfo of whichever content type the
+// (already unwrapped) message carries. Conversation (plain text) has
+// no ContextInfo and can never be a reply.
+func contextReplyTo(msg *waE2E.Message) replyToRef {
+	var ci *waE2E.ContextInfo
+	switch {
+	case msg.GetExtendedTextMessage() != nil:
+		ci = msg.GetExtendedTextMessage().GetContextInfo()
+	case msg.GetImageMessage() != nil:
+		ci = msg.GetImageMessage().GetContextInfo()
+	case msg.GetVideoMessage() != nil:
+		ci = msg.GetVideoMessage().GetContextInfo()
+	case msg.GetAudioMessage() != nil:
+		ci = msg.GetAudioMessage().GetContextInfo()
+	case msg.GetDocumentMessage() != nil:
+		ci = msg.GetDocumentMessage().GetContextInfo()
+	case msg.GetStickerMessage() != nil:
+		ci = msg.GetStickerMessage().GetContextInfo()
+	}
+	if ci == nil {
+		return replyToRef{}
+	}
+	return replyToRef{ID: ci.GetStanzaID(), Sender: ci.GetParticipant()}
 }
 
 // classifyMessage reduces a waE2E message (live or history-sync) to the
@@ -955,7 +997,7 @@ func extractMessage(sessionID string, evt *events.Message) StoredMessage {
 // fields of the inner proto — unwrapping the container forms history
 // sync uses for messages originally sent from another device or inside
 // ephemeral/view-once chats.
-func classifyMessage(msg *waE2E.Message) (typ, body, mime string, mf mediaFields) {
+func classifyMessage(msg *waE2E.Message) (typ, body, mime string, mf mediaFields, rt replyToRef) {
 	for msg != nil {
 		if sent := msg.GetDeviceSentMessage(); sent != nil {
 			msg = sent.GetMessage()
@@ -988,40 +1030,41 @@ func classifyMessage(msg *waE2E.Message) (typ, body, mime string, mf mediaFields
 		break
 	}
 	if msg == nil {
-		return "other", "", "", mediaFields{}
+		return "other", "", "", mediaFields{}, replyToRef{}
 	}
+	rt = contextReplyTo(msg)
 	switch {
 	case msg.GetConversation() != "":
-		return "text", msg.GetConversation(), "", mediaFields{}
+		return "text", msg.GetConversation(), "", mediaFields{}, rt
 	case msg.GetExtendedTextMessage() != nil:
-		return "text", msg.GetExtendedTextMessage().GetText(), "", mediaFields{}
+		return "text", msg.GetExtendedTextMessage().GetText(), "", mediaFields{}, rt
 	case msg.GetImageMessage() != nil:
 		m := msg.GetImageMessage()
 		return "image", m.GetCaption(), m.GetMimetype(), mediaFields{
 			URL: m.GetURL(), DirectPath: m.GetDirectPath(), MediaKey: m.GetMediaKey(),
-			FileSHA256: m.GetFileSHA256(), FileEncSHA256: m.GetFileEncSHA256(), FileLength: m.GetFileLength()}
+			FileSHA256: m.GetFileSHA256(), FileEncSHA256: m.GetFileEncSHA256(), FileLength: m.GetFileLength()}, rt
 	case msg.GetVideoMessage() != nil:
 		m := msg.GetVideoMessage()
 		return "video", m.GetCaption(), m.GetMimetype(), mediaFields{
 			URL: m.GetURL(), DirectPath: m.GetDirectPath(), MediaKey: m.GetMediaKey(),
-			FileSHA256: m.GetFileSHA256(), FileEncSHA256: m.GetFileEncSHA256(), FileLength: m.GetFileLength()}
+			FileSHA256: m.GetFileSHA256(), FileEncSHA256: m.GetFileEncSHA256(), FileLength: m.GetFileLength()}, rt
 	case msg.GetAudioMessage() != nil:
 		m := msg.GetAudioMessage()
 		return "audio", "", m.GetMimetype(), mediaFields{
 			URL: m.GetURL(), DirectPath: m.GetDirectPath(), MediaKey: m.GetMediaKey(),
-			FileSHA256: m.GetFileSHA256(), FileEncSHA256: m.GetFileEncSHA256(), FileLength: m.GetFileLength()}
+			FileSHA256: m.GetFileSHA256(), FileEncSHA256: m.GetFileEncSHA256(), FileLength: m.GetFileLength()}, rt
 	case msg.GetDocumentMessage() != nil:
 		m := msg.GetDocumentMessage()
 		return "document", m.GetFileName(), m.GetMimetype(), mediaFields{
 			URL: m.GetURL(), DirectPath: m.GetDirectPath(), MediaKey: m.GetMediaKey(),
-			FileSHA256: m.GetFileSHA256(), FileEncSHA256: m.GetFileEncSHA256(), FileLength: m.GetFileLength()}
+			FileSHA256: m.GetFileSHA256(), FileEncSHA256: m.GetFileEncSHA256(), FileLength: m.GetFileLength()}, rt
 	case msg.GetStickerMessage() != nil:
 		m := msg.GetStickerMessage()
 		return "sticker", "", m.GetMimetype(), mediaFields{
 			URL: m.GetURL(), DirectPath: m.GetDirectPath(), MediaKey: m.GetMediaKey(),
-			FileSHA256: m.GetFileSHA256(), FileEncSHA256: m.GetFileEncSHA256(), FileLength: m.GetFileLength()}
+			FileSHA256: m.GetFileSHA256(), FileEncSHA256: m.GetFileEncSHA256(), FileLength: m.GetFileLength()}, rt
 	default:
-		return "other", "", "", mediaFields{}
+		return "other", "", "", mediaFields{}, rt
 	}
 }
 

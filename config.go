@@ -23,11 +23,16 @@ type Config struct {
 	DeviceDialect string `json:"device_dialect"` // "postgres" (prod) or "sqlite3" (local dev only)
 	// MsgDBURL backs OUR OWN chats/messages/events tables. Separate database
 	// from the device store so a bug here can never corrupt key material.
-	MsgDBURL      string          `json:"msg_db_url"` // empty = in-memory store (dev/tests)
-	APIKey        string          `json:"-"`          // from GATEWAY_API_KEY env only, never from file
-	Sessions      []SessionConfig `json:"sessions"`
-	WebhookURL    string          `json:"webhook_url"` // optional: POST every persisted event here
-	WebhookSecret string          `json:"-"`           // WEBHOOK_SECRET env only; HMAC-signs webhook posts when set
+	MsgDBURL string `json:"msg_db_url"` // empty = in-memory store (dev/tests)
+	APIKey   string `json:"-"`          // from GATEWAY_API_KEY env only, never from file
+	// DisableGlobalKey retires the legacy global key (scoped-token
+	// phase 3): scoped tokens keep working, the global key is refused.
+	// Set GATEWAY_DISABLE_GLOBAL_KEY=1 only after every client has
+	// been moved to a scoped token and verified.
+	DisableGlobalKey bool            `json:"-"`
+	Sessions         []SessionConfig `json:"sessions"`
+	WebhookURL       string          `json:"webhook_url"` // optional: POST every persisted event here
+	WebhookSecret    string          `json:"-"`           // WEBHOOK_SECRET env only; HMAC-signs webhook posts when set
 	// AllowInsecureNoAuth is the explicit dev-only escape hatch for
 	// H-1: without it the gateway REFUSES TO START when GATEWAY_API_KEY
 	// is empty. Loopback dev only; loudly logged at startup.
@@ -68,10 +73,11 @@ func loadConfig() (*Config, error) {
 	if v := os.Getenv("WEBHOOK_URL"); v != "" {
 		cfg.WebhookURL = v
 	}
+	cfg.DisableGlobalKey = os.Getenv("GATEWAY_DISABLE_GLOBAL_KEY") == "1"
 	cfg.APIKey = os.Getenv("GATEWAY_API_KEY")
 	cfg.WebhookSecret = os.Getenv("WEBHOOK_SECRET")
 	cfg.AllowInsecureNoAuth = os.Getenv("GATEWAY_ALLOW_NO_AUTH") == "1"
-	if cfg.APIKey == "" && !cfg.AllowInsecureNoAuth {
+	if cfg.APIKey == "" && !cfg.AllowInsecureNoAuth && !cfg.DisableGlobalKey {
 		return nil, fmt.Errorf("GATEWAY_API_KEY is empty: refusing to start with an unauthenticated API (GATEWAY_ALLOW_NO_AUTH=1 is a loopback-dev-only bypass)")
 	}
 	if len(cfg.Sessions) == 0 {
