@@ -1,0 +1,1 @@
+{"device_dialect":"postgres","listen_addr":":8080","sessions":[{"display_name":"Example Primary","id":"primary","phone":"15551234567"},{"display_name":"Example Secondary","id":"secondary","phone":"15557654321"}],"webhook_url":""}

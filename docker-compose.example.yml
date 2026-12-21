@@ -1,0 +1,67 @@
+# Standalone stack for the whatsmeow gateway, with its own database and
+# its own compose project name.
+# Secrets come from the host env / secret store, never from this file.
+name: whatsmeow-gateway
+
+services:
+  gateway:
+    build: .
+    image: whatsmeow-gateway:0.1.0
+    restart: unless-stopped
+    environment:
+      GATEWAY_LISTEN: ":8080"
+      GATEWAY_CONFIG: "/etc/gateway/config.json"
+      # Device store (whatsmeow sqlstore ONLY) and message store are
+      # separate databases on the same Postgres, by design.
+      DEVICE_DIALECT: "postgres"
+      # M-3: split least-privilege DB roles — the device store and the
+      # read model connect as DIFFERENT users, each owning only its own
+      # database. The bootstrap superuser below is init/maintenance
+      # only; the application never connects as it.
+      DEVICE_DB_URL: "postgres://wmgw_device:${WMGW_DEVICE_DB_PASSWORD:?set in host env}@db:5432/wm_device?sslmode=disable"
+      MSG_DB_URL: "postgres://wmgw_msg:${WMGW_MSG_DB_PASSWORD:?set in host env}@db:5432/wm_messages?sslmode=disable"
+      GATEWAY_API_KEY: "${GATEWAY_API_KEY:?set in host env}"
+      WEBHOOK_URL: "${WEBHOOK_URL:-}"
+      WEBHOOK_SECRET: "${WEBHOOK_SECRET:-}"
+    volumes:
+      - ./config.json:/etc/gateway/config.json:ro
+    ports:
+      - "127.0.0.1:8091:8080" # localhost only; your consumer API fronts it
+    depends_on:
+      - db
+    # L-2 container hardening (gateway service only — the Postgres
+    # entrypoint needs its setuid helpers, so db is left as-is).
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - default
+      - ahgw
+
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: gateway
+      POSTGRES_PASSWORD: "${WMGW_DB_PASSWORD:?set in host env}"
+      # Consumed by db-init/02-roles.sh on first init only.
+      WMGW_DEVICE_DB_PASSWORD: "${WMGW_DEVICE_DB_PASSWORD:?set in host env}"
+      WMGW_MSG_DB_PASSWORD: "${WMGW_MSG_DB_PASSWORD:?set in host env}"
+    volumes:
+      - wmgw-pg:/var/lib/postgresql/data
+      - ./db-init:/docker-entrypoint-initdb.d:ro
+    # No host port: only the gateway talks to it.
+
+volumes:
+  wmgw-pg:
+
+networks:
+  # Dedicated bridge network shared ONLY with the Cloudflare tunnel
+  # container (M-5): cloudflared reaches the gateway as
+  # whatsmeow-gateway:8080 over this network instead of host loopback.
+  ahgw:
+    name: ahgw-net

@@ -1,0 +1,322 @@
+package main
+
+// Unit tests for the hardening release. Each test names the finding
+// it pins down (H-1, H-2, H-3, M-2, ...).
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+// H-1: the gateway refuses to start with an empty API key unless the
+// explicit dev bypass is set.
+func TestLoadConfigFailsClosedWithoutKey(t *testing.T) {
+	t.Setenv("GATEWAY_CONFIG", "")
+	t.Setenv("GATEWAY_API_KEY", "")
+	t.Setenv("GATEWAY_ALLOW_NO_AUTH", "")
+	if _, err := loadConfig(); err == nil {
+		t.Fatal("loadConfig succeeded with an empty GATEWAY_API_KEY — auth would fail open")
+	}
+	t.Setenv("GATEWAY_ALLOW_NO_AUTH", "1")
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig with dev bypass: %v", err)
+	}
+	if !cfg.AllowInsecureNoAuth {
+		t.Fatal("dev bypass flag not recorded on the config")
+	}
+}
+
+// H-1: the auth middleware itself fails closed and accepts only the
+// exact bearer token (constant-time compare path).
+func TestAuthMiddleware(t *testing.T) {
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+	})
+	run := func(srv *server, header string) int {
+		req := httptest.NewRequest(http.MethodGet, "/sessions", nil)
+		if header != "" {
+			req.Header.Set("Authorization", header)
+		}
+		rec := httptest.NewRecorder()
+		srv.auth(next)(rec, req)
+		return rec.Code
+	}
+	srv := &server{cfg: &Config{APIKey: "test-key-123"}}
+	if code := run(srv, ""); code != 401 {
+		t.Fatalf("no header: got %d, want 401", code)
+	}
+	if code := run(srv, "Bearer wrong"); code != 401 {
+		t.Fatalf("wrong key: got %d, want 401", code)
+	}
+	if code := run(srv, "Bearer test-key-1234"); code != 401 {
+		t.Fatalf("longer key: got %d, want 401", code)
+	}
+	if code := run(srv, "Bearer test-key-123"); code != 200 {
+		t.Fatalf("correct key: got %d, want 200", code)
+	}
+	// Empty configured key + no bypass: closed even to a presented key.
+	closed := &server{cfg: &Config{}}
+	if code := run(closed, "Bearer anything"); code != 401 {
+		t.Fatalf("empty key, no bypass: got %d, want 401", code)
+	}
+	// Empty key + explicit bypass: open (dev only).
+	open := &server{cfg: &Config{AllowInsecureNoAuth: true}}
+	if code := run(open, ""); code != 200 {
+		t.Fatalf("empty key, bypass: got %d, want 200", code)
+	}
+}
+
+// H-2: no media key material or CDN locators in any serialized
+// StoredMessage (message/search responses, event payloads, webhooks).
+func TestStoredMessageJSONExcludesMediaFields(t *testing.T) {
+	key := []byte("super-secret-media-key-32-bytes!")
+	m := StoredMessage{
+		SessionID: "s", ChatJID: "1@lid", ID: "ABC", Type: "image",
+		MediaURL:           "https://mmg.whatsapp.net/secret-path",
+		MediaDirectPath:    "/secret/direct/path",
+		MediaKey:           key,
+		MediaFileSHA256:    []byte("filehash"),
+		MediaFileEncSHA256: []byte("enchash"),
+		MediaFileLength:    1234,
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	for _, bad := range []string{
+		"media_key", "media_url", "media_direct_path",
+		"media_file_sha256", "media_file_enc_sha256",
+		"mmg.whatsapp.net", "/secret/direct/path",
+		base64.StdEncoding.EncodeToString(key),
+		base64.StdEncoding.EncodeToString([]byte("filehash")),
+		base64.StdEncoding.EncodeToString([]byte("enchash")),
+	} {
+		if strings.Contains(s, bad) {
+			t.Fatalf("serialized StoredMessage leaks %q: %s", bad, s)
+		}
+	}
+	// The event envelope (StoredEvent payload) is built from the same
+	// marshal — assert the payload shape too.
+	ev := StoredEvent{SessionID: "s", Kind: "message", Payload: string(b)}
+	eb, _ := json.Marshal(ev)
+	if strings.Contains(string(eb), "media_key") {
+		t.Fatalf("event payload leaks media_key: %s", eb)
+	}
+}
+
+// H-3a/H-3b: findSince must not verify an op with (a) a full-sync
+// re-emission in the incremental phases, (b) an observation stamped
+// before the send, or (c) a pre-mark observation that survives a tap
+// trim (the old index-mark reset-to-0 aliasing bug).
+func TestFindSinceRejectsStaleEvidence(t *testing.T) {
+	tap := newAppStateTap()
+	chat := "123@lid"
+	now := time.Now()
+
+	// A full-sync observation recorded after the mark: rejected in
+	// incremental mode, accepted in the phase-C snapshot mode.
+	mark := tap.mark()
+	tap.record(appStateObservation{Op: "delete", ChatID: chat, Value: true, FromFullSync: true})
+	if _, ok := tap.findSince(mark, "delete", chat, true, false, now.Add(-time.Minute)); ok {
+		t.Fatal("full-sync observation verified an incremental-phase check (H-3a)")
+	}
+	if _, ok := tap.findSince(mark, "delete", chat, true, true, now.Add(-time.Minute)); !ok {
+		t.Fatal("full-sync observation not accepted in snapshot mode")
+	}
+
+	// An observation stamped before the send is not evidence of it.
+	mark2 := tap.mark()
+	tap.record(appStateObservation{Op: "archive", ChatID: chat, Value: true})
+	if _, ok := tap.findSince(mark2, "archive", chat, true, false, now.Add(time.Hour)); ok {
+		t.Fatal("pre-send observation verified the op (H-3a timestamp leg)")
+	}
+	if _, ok := tap.findSince(mark2, "archive", chat, true, false, now.Add(-time.Minute)); !ok {
+		t.Fatal("post-send observation was not accepted")
+	}
+
+	// Trim aliasing: a matching observation recorded BEFORE the mark
+	// must stay invisible after the buffer trims past it.
+	tap2 := newAppStateTap()
+	for i := 0; i < 1499; i++ {
+		tap2.record(appStateObservation{Op: "pin", ChatID: "filler@lid", Value: true})
+	}
+	tap2.record(appStateObservation{Op: "delete", ChatID: chat, Value: true}) // seq 1500
+	mark3 := tap2.mark()
+	for i := 0; i < 600; i++ {
+		tap2.record(appStateObservation{Op: "pin", ChatID: "filler@lid", Value: true})
+	}
+	if _, ok := tap2.findSince(mark3, "delete", chat, true, false, time.Time{}); ok {
+		t.Fatal("pre-mark observation verified after tap trim (H-3b)")
+	}
+}
+
+// NEW-3 (H-3 Phase C residual): in snapshot mode, an observation
+// whose WhatsApp mutation timestamp predates the send — beyond the
+// clock-skew allowance — must NOT verify the op: a full sync replays
+// historical mutations with their original timestamps, so a
+// DeleteChat from long before a failed new delete would otherwise
+// falsely verify it. A fresh mutation timestamp verifies.
+func TestFindSinceSnapshotRequiresFreshMutationTimestamp(t *testing.T) {
+	tap := newAppStateTap()
+	chat := "123@lid"
+	sentAt := time.Now()
+	mark := tap.mark()
+
+	// Historical delete (an hour before the send), replayed by the
+	// snapshot scan: rejected.
+	tap.record(appStateObservation{Op: "delete", ChatID: chat, Value: true, FromFullSync: true,
+		MutationAt: sentAt.Add(-time.Hour)})
+	if _, ok := tap.findSince(mark, "delete", chat, true, true, sentAt); ok {
+		t.Fatal("historical mutation timestamp verified a new delete in snapshot mode (NEW-3)")
+	}
+
+	// A mutation stamped within the skew window of the send: accepted.
+	tap.record(appStateObservation{Op: "delete", ChatID: chat, Value: true, FromFullSync: true,
+		MutationAt: sentAt.Add(-appStateClockSkew / 2)})
+	if _, ok := tap.findSince(mark, "delete", chat, true, true, sentAt); !ok {
+		t.Fatal("fresh mutation timestamp not accepted in snapshot mode (NEW-3)")
+	}
+}
+
+// M-2: LID mapping validation and conflict rejection.
+func TestPutLIDMappingValidation(t *testing.T) {
+	ctx := context.Background()
+	ms := newMemStore()
+	if err := ms.PutLIDMapping(ctx, "s", "123@s.whatsapp.net", "123@s.whatsapp.net"); err == nil {
+		t.Fatal("accepted a non-@lid LID value")
+	}
+	if err := ms.PutLIDMapping(ctx, "s", "123@lid", "123@lid"); err == nil {
+		t.Fatal("accepted a non-PN value on the PN side")
+	}
+	if err := ms.PutLIDMapping(ctx, "s", "123@lid", "123@s.whatsapp.net"); err != nil {
+		t.Fatalf("valid mapping rejected: %v", err)
+	}
+	if err := ms.PutLIDMapping(ctx, "s", "123@lid", "123@s.whatsapp.net"); err != nil {
+		t.Fatalf("idempotent re-write rejected: %v", err)
+	}
+	if err := ms.PutLIDMapping(ctx, "s", "123@lid", "999@s.whatsapp.net"); err == nil {
+		t.Fatal("conflicting PN overwrite accepted")
+	}
+}
+
+// M-2 residual: two distinct @lid entries must never map to the same
+// (session, pn) — PN->LID resolution would be ambiguous. The same
+// pair re-put is idempotent, and the same PN in another session is a
+// separate namespace.
+func TestPutLIDMappingPNReuseConflict(t *testing.T) {
+	ctx := context.Background()
+	ms := newMemStore()
+	if err := ms.PutLIDMapping(ctx, "s", "111@lid", "15550001111@s.whatsapp.net"); err != nil {
+		t.Fatalf("first mapping rejected: %v", err)
+	}
+	if err := ms.PutLIDMapping(ctx, "s", "222@lid", "15550001111@s.whatsapp.net"); err == nil {
+		t.Fatal("second lid claiming the same PN accepted (M-2 residual)")
+	}
+	if err := ms.PutLIDMapping(ctx, "s", "111@lid", "15550001111@s.whatsapp.net"); err != nil {
+		t.Fatalf("idempotent re-put rejected: %v", err)
+	}
+	if err := ms.PutLIDMapping(ctx, "other", "222@lid", "15550001111@s.whatsapp.net"); err != nil {
+		t.Fatalf("same PN in another session rejected: %v", err)
+	}
+	// The pure decision function the stores share agrees.
+	if _, ok := lidPNConflict(map[string]string{"111@lid": "15550001111@s.whatsapp.net"}, "222@lid", "15550001111@s.whatsapp.net"); !ok {
+		t.Fatal("lidPNConflict missed a PN-reuse conflict")
+	}
+	if _, ok := lidPNConflict(map[string]string{"111@lid": "15550001111@s.whatsapp.net"}, "111@lid", "15550001111@s.whatsapp.net"); ok {
+		t.Fatal("lidPNConflict flagged an idempotent re-put")
+	}
+}
+
+// M-2: bare national numbers are rejected; full international numbers
+// and full JIDs pass.
+func TestParseChatJID(t *testing.T) {
+	if _, err := parseChatJID("2125550147"); err == nil {
+		t.Fatal("bare 10-digit national number accepted")
+	}
+	if _, err := parseChatJID(""); err == nil {
+		t.Fatal("empty chat id accepted")
+	}
+	if _, err := parseChatJID("not-a-number"); err == nil {
+		t.Fatal("non-numeric bare id accepted")
+	}
+	j, err := parseChatJID("15551234567")
+	if err != nil || j.String() != "15551234567@s.whatsapp.net" {
+		t.Fatalf("international number: %v %v", j, err)
+	}
+	if j, err = parseChatJID("+15551234567"); err != nil || j.String() != "15551234567@s.whatsapp.net" {
+		t.Fatalf("+prefixed number: %v %v", j, err)
+	}
+	if j, err = parseChatJID("123456789012345@lid"); err != nil || j.String() != "123456789012345@lid" {
+		t.Fatalf("@lid JID: %v %v", j, err)
+	}
+	if j, err = parseChatJID("120363012345678901@g.us"); err != nil || j.String() != "120363012345678901@g.us" {
+		t.Fatalf("group JID: %v %v", j, err)
+	}
+}
+
+// M-4: limit clamping and LIKE escaping.
+func TestClampLimitAndEscapeLike(t *testing.T) {
+	if got := clampLimit(0, 100); got != 100 {
+		t.Fatalf("clampLimit(0) = %d, want 100", got)
+	}
+	if got := clampLimit(-5, 100); got != 100 {
+		t.Fatalf("clampLimit(-5) = %d, want 100", got)
+	}
+	if got := clampLimit(50, 100); got != 50 {
+		t.Fatalf("clampLimit(50) = %d, want 50", got)
+	}
+	if got := clampLimit(1_000_000, 100); got != maxQueryLimit {
+		t.Fatalf("clampLimit(1e6) = %d, want %d", got, maxQueryLimit)
+	}
+	if got := escapeLike(`50%_x\`); got != `50\%\_x\\` {
+		t.Fatalf("escapeLike = %q", got)
+	}
+}
+
+// M-1: the op gate allows one in-flight call per family, enforces the
+// cooldown, and keeps families independent.
+func TestAcquireOpGate(t *testing.T) {
+	srv := &server{cfg: &Config{}}
+	release, _, ok := srv.acquireOp("s1", "resend", time.Minute)
+	if !ok {
+		t.Fatal("first resend acquire refused")
+	}
+	if _, _, ok := srv.acquireOp("s1", "resend", time.Minute); ok {
+		t.Fatal("second in-flight resend acquire allowed")
+	}
+	release()
+	if _, retry, ok := srv.acquireOp("s1", "resend", time.Minute); ok || retry <= 0 {
+		t.Fatal("resend acquire inside cooldown allowed (or no retry hint)")
+	}
+	rel2, _, ok := srv.acquireOp("s1", "history", time.Minute)
+	if !ok {
+		t.Fatal("history family blocked by resend cooldown")
+	}
+	rel2()
+	rel3, _, ok := srv.acquireOp("s2", "resend", time.Minute)
+	if !ok {
+		t.Fatal("other session blocked by s1 resend gate")
+	}
+	rel3()
+}
+
+// H-6: filename sanitization for the media Content-Disposition.
+func TestSanitizeFilename(t *testing.T) {
+	if got := sanitizeFilename(`3A4C"AA/BB CC`); got != "3A4C_AA_BB_CC" {
+		t.Fatalf("sanitizeFilename = %q", got)
+	}
+	if got := sanitizeFilename("ABC-123_x.y"); got != "ABC-123_x.y" {
+		t.Fatalf("sanitizeFilename mangled a safe id: %q", got)
+	}
+	if got := sanitizeFilename(""); got == "" {
+		t.Fatal("sanitizeFilename returned empty")
+	}
+}

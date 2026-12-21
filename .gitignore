@@ -1,0 +1,29 @@
+# Built binary
+/whatsmeow-gateway
+
+# Local config and secrets — never commit
+.env
+.env.*
+!.env.example
+config.json
+config.*.json
+!config.example.json
+*credential*
+*secret*
+*.key
+*.pem
+
+# Databases and device-store data
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# Logs
+*.log
+logs/
+
+# OS / editor noise
+.DS_Store
+.idea/
+.vscode/
