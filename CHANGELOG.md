@@ -2,6 +2,12 @@
 
 ## Unreleased — v0.1.0 scaffold
 
+- Resolve no longer panics when a session's device was never saved
+  (unpaired, or logged out and restarted). `GET /sessions/{id}/resolve/{jid}`
+  with a phone-number JID returns 503 JSON when the LID store is not
+  ready. The same nil LID and AppState store reads are guarded on
+  app-state canonicalization, sent-message recording, LID recording,
+  and `GET /sessions/{id}/appstate_health`.
 - Reply linkage: `classifyMessage` now extracts the quoted message's
   ID and sender from the proto's `ContextInfo`, stored as additive
   `reply_to_id` / `reply_to_sender` columns and serialized as
