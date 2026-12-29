@@ -61,10 +61,11 @@ type chatAccountState struct {
 }
 
 func (s *Session) chatSettings(ctx context.Context, chat types.JID) (*chatAccountState, error) {
-	if s.client.Store.ChatSettings == nil {
+	dev := s.deviceStore()
+	if dev == nil || dev.ChatSettings == nil {
 		return nil, fmt.Errorf("chat settings store unavailable")
 	}
-	cs, err := s.client.Store.ChatSettings.GetChatSettings(ctx, chat)
+	cs, err := dev.ChatSettings.GetChatSettings(ctx, chat)
 	if err != nil {
 		return nil, err
 	}
@@ -77,7 +78,11 @@ func (s *Session) chatSettings(ctx context.Context, chat types.JID) (*chatAccoun
 }
 
 func (s *Session) appStateVersion(ctx context.Context, name appstate.WAPatchName) (uint64, error) {
-	v, _, err := s.client.Store.AppState.GetAppStateVersion(ctx, string(name))
+	dev := s.deviceStore()
+	if dev == nil || dev.AppState == nil {
+		return 0, fmt.Errorf("app state store unavailable")
+	}
+	v, _, err := dev.AppState.GetAppStateVersion(ctx, string(name))
 	return v, err
 }
 

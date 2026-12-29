@@ -13,7 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/types"
+	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -393,4 +397,185 @@ func TestSkipReadModelRowBotFlood(t *testing.T) {
 	if len(rows) != 1 || rows[0].ID != "R1" {
 		t.Fatalf("mem store kept %d rows, want only R1: %+v", len(rows), rows)
 	}
+}
+
+// GET /sessions/{id}/resolve/{jid} with a phone-number JID reads
+// client.Store.LIDs. sqlstore.NewDevice() leaves LIDs nil until the
+// device is saved or loaded, so an unpaired or logged-out session
+// after a restart panics on that path. The client and Store pointers
+// themselves stay non-nil.
+func TestResolveDoesNotPanicWhenLIDStoreNil(t *testing.T) {
+	device := &store.Device{}
+	if device.LIDs != nil {
+		t.Fatal("fixture is wrong: expected a nil LID store")
+	}
+	cli := whatsmeow.NewClient(device, waLog.Noop)
+	if cli == nil || cli.Store == nil {
+		t.Fatal("fixture is wrong: client and Store should be non-nil")
+	}
+	ms := newMemStore()
+	sess := &Session{
+		cfg:    SessionConfig{ID: "test-session", Phone: "15550001111"},
+		client: cli,
+		store:  ms,
+	}
+	srv := &server{
+		cfg:      &Config{AllowInsecureNoAuth: true},
+		sessions: map[string]*Session{"test-session": sess},
+		store:    ms,
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/sessions/test-session/resolve/15550002222@s.whatsapp.net", nil)
+	rec := httptest.NewRecorder()
+	defer func() {
+		if recov := recover(); recov != nil {
+			t.Fatalf("GET /resolve panicked: %v", recov)
+		}
+	}()
+	srv.routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status %d body %s, want 503", rec.Code, rec.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("response is not JSON: %v (%s)", err, rec.Body.String())
+	}
+	errMsg, _ := body["error"].(string)
+	if errMsg == "" {
+		t.Fatalf("503 body missing error: %s", rec.Body.String())
+	}
+}
+
+func TestResolveLIDInputDoesNotNeedLIDStore(t *testing.T) {
+	_, srv := newResolveTestServer(&store.Device{})
+	req := httptest.NewRequest(http.MethodGet, "/sessions/test-session/resolve/123456789012345@lid", nil)
+	rec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d body %s, want 200", rec.Code, rec.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["chat_id"] != "123456789012345@lid" || body["is_lid"] != true {
+		t.Fatalf("lid resolve changed: %s", rec.Body.String())
+	}
+}
+
+func TestResolveReturnsMappedLIDWhenStoreReady(t *testing.T) {
+	device := &store.Device{LIDs: stubLIDStore{
+		pn:  "15550002222",
+		lid: "123456789012345",
+	}}
+	_, srv := newResolveTestServer(device)
+	req := httptest.NewRequest(http.MethodGet, "/sessions/test-session/resolve/15550002222@s.whatsapp.net", nil)
+	rec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d body %s, want 200", rec.Code, rec.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["chat_id"] != "123456789012345@lid" || body["is_lid"] != true {
+		t.Fatalf("mapped resolve = %s", rec.Body.String())
+	}
+}
+
+func TestResolveFallsBackToPNWhenDisconnectedAndUnmapped(t *testing.T) {
+	device := &store.Device{LIDs: stubLIDStore{}}
+	_, srv := newResolveTestServer(device)
+	req := httptest.NewRequest(http.MethodGet, "/sessions/test-session/resolve/15550002222@s.whatsapp.net", nil)
+	rec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d body %s, want 200", rec.Code, rec.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["chat_id"] != "15550002222@s.whatsapp.net" || body["is_lid"] != false {
+		t.Fatalf("unmapped resolve = %s", rec.Body.String())
+	}
+}
+
+func TestAppStateHealthDoesNotPanicWhenAppStateNil(t *testing.T) {
+	_, srv := newResolveTestServer(&store.Device{})
+	req := httptest.NewRequest(http.MethodGet, "/sessions/test-session/appstate_health", nil)
+	rec := httptest.NewRecorder()
+	defer func() {
+		if recov := recover(); recov != nil {
+			t.Fatalf("GET /appstate_health panicked: %v", recov)
+		}
+	}()
+	srv.routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status %d body %s, want 503", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRecordLIDsDoesNotPanicWhenLIDStoreNil(t *testing.T) {
+	sess, _ := newResolveTestServer(&store.Device{})
+	defer func() {
+		if recov := recover(); recov != nil {
+			t.Fatalf("recordLIDs panicked: %v", recov)
+		}
+	}()
+	sess.recordLIDs(context.Background(), mustParseJID(t, "123456789012345@lid"))
+}
+
+func newResolveTestServer(device *store.Device) (*Session, *server) {
+	cli := whatsmeow.NewClient(device, waLog.Noop)
+	ms := newMemStore()
+	sess := &Session{
+		cfg:    SessionConfig{ID: "test-session", Phone: "15550001111"},
+		client: cli,
+		store:  ms,
+	}
+	srv := &server{
+		cfg:      &Config{AllowInsecureNoAuth: true},
+		sessions: map[string]*Session{"test-session": sess},
+		store:    ms,
+	}
+	return sess, srv
+}
+
+func mustParseJID(t *testing.T, raw string) types.JID {
+	t.Helper()
+	j, err := parseChatJID(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return j
+}
+
+// stubLIDStore is a tiny in-memory LID map for resolve tests. Empty
+// pn/lid means "no mapping", matching a disconnected paired session
+// whose local store has not learned this contact yet.
+type stubLIDStore struct {
+	pn  string
+	lid string
+}
+
+func (s stubLIDStore) PutManyLIDMappings(context.Context, []store.LIDMapping) error {
+	return nil
+}
+func (s stubLIDStore) PutLIDMapping(context.Context, types.JID, types.JID) error { return nil }
+func (s stubLIDStore) GetPNForLID(_ context.Context, lid types.JID) (types.JID, error) {
+	if s.lid != "" && lid.User == s.lid {
+		return types.JID{User: s.pn, Server: types.DefaultUserServer}, nil
+	}
+	return types.JID{}, nil
+}
+func (s stubLIDStore) GetLIDForPN(_ context.Context, pn types.JID) (types.JID, error) {
+	if s.pn != "" && pn.User == s.pn {
+		return types.JID{User: s.lid, Server: types.HiddenUserServer}, nil
+	}
+	return types.JID{}, nil
+}
+func (s stubLIDStore) GetManyLIDsForPNs(context.Context, []types.JID) (map[types.JID]types.JID, error) {
+	return nil, nil
 }

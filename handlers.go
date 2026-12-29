@@ -203,6 +203,12 @@ func (srv *server) appStateHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	h, err := s.appStateHealth(r.Context())
 	if err != nil {
+		// Same never-saved-device gap as resolve: AppState is nil until
+		// sqlstore initializes the device. Answer 503, not a panic.
+		if s.deviceStore() == nil || s.deviceStore().AppState == nil {
+			writeErr(w, 503, err)
+			return
+		}
 		writeErr(w, 502, err)
 		return
 	}
@@ -962,6 +968,12 @@ func (srv *server) appStateOp(w http.ResponseWriter, r *http.Request,
 	// accounts the account's app state keys 1:1 chats by @lid; an op
 	// addressed to the PN form targets a different (empty) chat and
 	// could "verify" against it while the real chat sits untouched.
+	if chat.Server == types.DefaultUserServer {
+		if err := s.resolveReady(); err != nil {
+			writeErr(w, 503, err)
+			return
+		}
+	}
 	chat = s.resolveChatJID(r.Context(), chat)
 	res, err := op(r.Context(), s, chat)
 	if err != nil {
@@ -988,6 +1000,14 @@ func (srv *server) resolve(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, 400, err)
 		return
+	}
+	// PN-form resolve reads Store.LIDs. That field is nil until
+	// sqlstore initializes the device.
+	if chat.Server == types.DefaultUserServer {
+		if err := s.resolveReady(); err != nil {
+			writeErr(w, 503, err)
+			return
+		}
 	}
 	canonical := s.resolveChatJID(r.Context(), chat)
 	writeJSON(w, 200, map[string]any{
@@ -1199,7 +1219,7 @@ func (srv *server) contacts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	if s.client.Store.Contacts == nil {
+	if s.deviceStore() == nil || s.deviceStore().Contacts == nil {
 		// A never-saved device has no contact sub-store wired yet
 		// (sqlstore assigns it when the device is persisted/loaded).
 		writeErr(w, 502, fmt.Errorf("contact store not available for this session (not paired yet?)"))

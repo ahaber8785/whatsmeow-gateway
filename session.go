@@ -160,6 +160,43 @@ func (t *appStateTap) findSince(mark uint64, op, chatID string, value bool, allo
 
 func (s *Session) ID() string { return s.cfg.ID }
 
+// deviceStore returns the whatsmeow device store, or nil when the
+// session or client was never wired. Production sessions always get a
+// client from newSession; the nil checks keep HTTP handlers from
+// panicking if a Session is only partly constructed.
+func (s *Session) deviceStore() *store.Device {
+	if s == nil || s.client == nil {
+		return nil
+	}
+	return s.client.Store
+}
+
+// lidStore returns the device LID map. sqlstore leaves Device.LIDs nil
+// on a never-saved device (NewDevice) and only assigns the container
+// map in initializeDevice, which runs when the device is persisted or
+// loaded. A logged-out session whose device row was deleted comes back
+// after restart as a fresh NewDevice, so LIDs is nil even though the
+// client and Store pointers are not.
+func (s *Session) lidStore() store.LIDStore {
+	dev := s.deviceStore()
+	if dev == nil {
+		return nil
+	}
+	return dev.LIDs
+}
+
+// resolveReady reports why PN-to-LID resolution cannot run. The resolve
+// handler turns this into HTTP 503 instead of touching a nil LID store.
+func (s *Session) resolveReady() error {
+	if s.deviceStore() == nil {
+		return fmt.Errorf("session client is not ready")
+	}
+	if s.lidStore() == nil {
+		return fmt.Errorf("session LID store is not ready (device not paired or not loaded)")
+	}
+	return nil
+}
+
 type connState struct {
 	Session   string `json:"session"`
 	Phone     string `json:"phone"`
@@ -170,9 +207,13 @@ type connState struct {
 }
 
 func (s *Session) state() connState {
-	st := connState{Session: s.cfg.ID, Phone: s.cfg.Phone,
-		Connected: s.client.IsConnected(), LoggedIn: s.client.IsLoggedIn()}
-	if s.client.Store.ID != nil {
+	st := connState{Session: s.cfg.ID, Phone: s.cfg.Phone, State: "logged_out"}
+	if s.client == nil {
+		return st
+	}
+	st.Connected = s.client.IsConnected()
+	st.LoggedIn = s.client.IsLoggedIn()
+	if s.client.Store != nil && s.client.Store.ID != nil {
 		st.JID = s.client.Store.ID.String()
 	}
 	switch {
@@ -492,11 +533,15 @@ func (s *Session) handleReceipt(ctx context.Context, evt *events.Receipt) {
 }
 
 func (s *Session) recordLIDs(ctx context.Context, jids ...types.JID) {
+	lids := s.lidStore()
+	if lids == nil || s.store == nil {
+		return
+	}
 	for _, j := range jids {
 		if j.Server != types.HiddenUserServer {
 			continue
 		}
-		pn, err := s.client.Store.LIDs.GetPNForLID(ctx, j)
+		pn, err := lids.GetPNForLID(ctx, j)
 		if err == nil && !pn.IsEmpty() {
 			_ = s.store.PutLIDMapping(ctx, s.cfg.ID, j.String(), pn.String())
 		}
@@ -571,8 +616,10 @@ func (s *Session) storeHistorySync(ctx context.Context, evt *events.HistorySync)
 			if senderID == "" {
 				senderID = wmi.GetParticipant()
 			}
-			if senderID == "" && key.GetFromMe() && s.client.Store.ID != nil {
-				senderID = s.client.Store.ID.ToNonAD().String()
+			if senderID == "" && key.GetFromMe() {
+				if dev := s.deviceStore(); dev != nil && dev.ID != nil {
+					senderID = dev.ID.ToNonAD().String()
+				}
 			}
 			if senderID == "" {
 				senderID = msgChatID
@@ -840,14 +887,26 @@ func (s *Session) resolveChatJID(ctx context.Context, pn types.JID) types.JID {
 	if pn.Server != types.DefaultUserServer {
 		return pn
 	}
-	if lid, err := s.client.Store.LIDs.GetLIDForPN(ctx, pn); err == nil && !lid.IsEmpty() {
-		_ = s.store.PutLIDMapping(ctx, s.cfg.ID, lid.String(), pn.String())
-		return lid
+	// Never dereference a nil client, Store, or LIDs map. The HTTP
+	// resolve handler already answers 503 in that state; this guard
+	// keeps app-state canonicalization and any other caller from
+	// panicking on the same path.
+	if lids := s.lidStore(); lids != nil {
+		if lid, err := lids.GetLIDForPN(ctx, pn); err == nil && !lid.IsEmpty() {
+			if s.store != nil {
+				_ = s.store.PutLIDMapping(ctx, s.cfg.ID, lid.String(), pn.String())
+			}
+			return lid
+		}
 	}
-	if infos, err := s.client.GetUserInfo(ctx, []types.JID{pn}); err == nil {
-		if info, ok := infos[pn]; ok && !info.LID.IsEmpty() {
-			_ = s.store.PutLIDMapping(ctx, s.cfg.ID, info.LID.String(), pn.String())
-			return info.LID
+	if s.client != nil {
+		if infos, err := s.client.GetUserInfo(ctx, []types.JID{pn}); err == nil {
+			if info, ok := infos[pn]; ok && !info.LID.IsEmpty() {
+				if s.store != nil {
+					_ = s.store.PutLIDMapping(ctx, s.cfg.ID, info.LID.String(), pn.String())
+				}
+				return info.LID
+			}
 		}
 	}
 	return pn
@@ -875,15 +934,17 @@ func (s *Session) recordSentMedia(ctx context.Context, chat types.JID, id types.
 func (s *Session) recordSent(ctx context.Context, chat types.JID, id types.MessageID, ts time.Time, typ, body, mime string, mf mediaFields) string {
 	canonical := chat
 	if chat.Server == types.DefaultUserServer {
-		if lid, err := s.client.Store.LIDs.GetLIDForPN(ctx, chat); err == nil && !lid.IsEmpty() {
-			canonical = lid
+		if lids := s.lidStore(); lids != nil {
+			if lid, err := lids.GetLIDForPN(ctx, chat); err == nil && !lid.IsEmpty() {
+				canonical = lid
+			}
 		}
 	}
 	m := StoredMessage{SessionID: s.cfg.ID, ChatJID: canonical.String(), ID: string(id),
 		Timestamp: ts, FromMe: true, Type: typ, Body: body, MediaMIME: mime}
 	mf.applyTo(&m)
-	if s.client.Store.ID != nil {
-		m.SenderJID = s.client.Store.ID.String()
+	if dev := s.deviceStore(); dev != nil && dev.ID != nil {
+		m.SenderJID = dev.ID.String()
 	}
 	if err := s.store.PutMessage(ctx, m); err != nil {
 		log.Printf("[%s] store sent message: %v", s.cfg.ID, err)
